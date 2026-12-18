@@ -17,18 +17,20 @@
 package com.android.axion.quicklook.provider
 
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.app.AlarmManager
 import android.os.Bundle
 import android.os.Handler
 import android.text.format.DateFormat
 import android.util.Log
-import com.android.axion.platform.AxPlatformClient
 import com.android.axion.quicklook.QuickLookTarget
 import com.android.axion.quicklook.R
 import com.android.axion.quicklook.util.SettingsHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
 class AlarmProvider(context: Context, workerHandler: Handler) :
@@ -36,11 +38,31 @@ class AlarmProvider(context: Context, workerHandler: Handler) :
 
     @Volatile private var currentTarget: QuickLookTarget? = null
 
-    private val platformExecutor = Executor { command -> workerHandler.post(command) }
-    private val callback =
-        AxPlatformClient.StateCallback { key, state ->
-            if (key == AxPlatformClient.KEY_ALARM) updateAlarm(state.getLong("triggerTime", 0L))
+    // LOSP native Alarm
+    private var registered = false
+    private val refresh = Runnable { refreshAlarm() }
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            refreshAlarm()
         }
+    }
+
+    private fun refreshAlarm() {
+        workerHandler.removeCallbacks(refresh)
+        if (!registered) return
+        val time = context.getSystemService(AlarmManager::class.java)
+            ?.nextAlarmClock?.triggerTime ?: 0L
+        updateAlarm(time)
+        val remaining = time - System.currentTimeMillis()
+        if (remaining > 0L) {
+            val delay = if (remaining > SHOW_THRESHOLD_MILLIS) {
+                remaining - SHOW_THRESHOLD_MILLIS
+            } else {
+                minOf(remaining, 60_000L)
+            }
+            workerHandler.postDelayed(refresh, delay)
+        }
+    }
 
     override val providerType
         get() = QuickLookTarget.TYPE_ALARM
@@ -57,19 +79,28 @@ class AlarmProvider(context: Context, workerHandler: Handler) :
     }
 
     override fun start() {
-        Log.d(TAG, "start: isEnabled=$isEnabled")
-        val client = AxPlatformClient.getInstance()
-        client.init(context)
-        client.registerCallback(platformExecutor, callback)
         workerHandler.post {
-            val triggerTime = client.getState(AxPlatformClient.KEY_ALARM)
-                .getLong("triggerTime", 0L)
-            if (triggerTime > 0) updateAlarm(triggerTime)
+            if (!registered) {
+                val filter = IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED).apply {
+                    addAction(Intent.ACTION_TIME_CHANGED)
+                    addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                    addAction(Intent.ACTION_USER_UNLOCKED)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                }
+                context.registerReceiver(receiver, filter, null, workerHandler, Context.RECEIVER_NOT_EXPORTED)
+                registered = true
+            }
+            refreshAlarm()
         }
     }
 
     override fun shutdown() {
-        AxPlatformClient.getInstance().unregisterCallback(callback)
+        workerHandler.post {
+            if (registered) context.unregisterReceiver(receiver)
+            registered = false
+            workerHandler.removeCallbacks(refresh)
+            currentTarget = null
+        }
     }
 
     private fun updateAlarm(triggerTime: Long) {

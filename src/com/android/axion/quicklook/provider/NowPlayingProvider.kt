@@ -18,16 +18,17 @@ package com.android.axion.quicklook.provider
 
 import android.app.PendingIntent
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import android.os.Handler
 import android.text.TextUtils
 import android.util.Log
-import com.android.axion.platform.AxPlatformClient
 import com.android.axion.quicklook.QuickLookAction
 import com.android.axion.quicklook.QuickLookTarget
 import com.android.axion.quicklook.R
 import com.android.axion.quicklook.util.SettingsHelper
-import java.util.concurrent.Executor
 
 class NowPlayingProvider(context: Context, workerHandler: Handler) :
     QuickLookProvider(context, workerHandler) {
@@ -38,13 +39,15 @@ class NowPlayingProvider(context: Context, workerHandler: Handler) :
         notifyUpdate()
     }
 
-    private val platformExecutor = Executor { command -> workerHandler.post(command) }
-    private val callback =
-        AxPlatformClient.StateCallback { key, state ->
-            if (key == AxPlatformClient.KEY_NOW_PLAYING) {
-                handleData(state.getString("action", ""), state.toBundle())
-            }
+    // LOSP native NowPlaying
+    private var registered = false
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (!registered || intent.getIntExtra(EXTRA_VERSION, 0) != 1) return
+            val action = intent.action ?: return
+            handleData(action, intent.extras ?: return)
         }
+    }
 
     override val providerType
         get() = QuickLookTarget.TYPE_NOW_PLAYING
@@ -61,15 +64,30 @@ class NowPlayingProvider(context: Context, workerHandler: Handler) :
     }
 
     override fun start() {
-        Log.d(TAG, "start: isEnabled=$isEnabled")
-        val client = AxPlatformClient.getInstance()
-        client.init(context)
-        client.registerCallback(platformExecutor, callback)
+        workerHandler.post {
+            if (!registered) {
+                val filter = IntentFilter().apply {
+                    addAction(ACTION_SHOW)
+                    addAction(ACTION_EXPAND)
+                    addAction(ACTION_HIDE)
+                }
+                context.registerReceiver(
+                    receiver, filter,
+                    "com.google.android.ambientindication.permission.AMBIENT_INDICATION",
+                    workerHandler, Context.RECEIVER_EXPORTED,
+                )
+                registered = true
+            }
+        }
     }
 
     override fun shutdown() {
-        workerHandler.removeCallbacks(hideRunnable)
-        AxPlatformClient.getInstance().unregisterCallback(callback)
+        workerHandler.post {
+            if (registered) context.unregisterReceiver(receiver)
+            registered = false
+            workerHandler.removeCallbacks(hideRunnable)
+            currentTarget = null
+        }
     }
 
     private fun handleData(action: String, data: Bundle) {

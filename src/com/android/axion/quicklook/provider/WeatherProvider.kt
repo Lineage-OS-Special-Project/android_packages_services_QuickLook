@@ -28,7 +28,7 @@ import com.android.axion.quicklook.QuickLookAction
 import com.android.axion.quicklook.QuickLookTarget
 import com.android.axion.quicklook.R
 import com.android.axion.quicklook.util.SettingsHelper
-import com.android.internal.util.losp.OmniJawsClient
+import org.omnirom.omnijaws.client.OmniJawsClient
 import java.io.ByteArrayOutputStream
 
 class WeatherProvider(context: Context, workerHandler: Handler) :
@@ -83,7 +83,7 @@ class WeatherProvider(context: Context, workerHandler: Handler) :
         }
 
         omniJawsClient.queryWeather(context)
-        val weatherInfo = omniJawsClient.getWeatherInfo()
+        val weatherInfo = omniJawsClient.weatherInfo
         if (weatherInfo == null || weatherInfo.temp == null || weatherInfo.condition == null) {
             currentTarget = null
             notifyUpdate()
@@ -137,7 +137,6 @@ class WeatherProvider(context: Context, workerHandler: Handler) :
     private fun loadConditionIconBytes(conditionCode: Int): ByteArray? {
         return try {
             val drawable = omniJawsClient.getWeatherConditionImage(context, conditionCode)
-                ?: return null
             val bitmap: Bitmap = if (drawable is BitmapDrawable) {
                 drawable.bitmap
             } else {

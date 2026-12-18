@@ -17,13 +17,14 @@
 package com.android.axion.quicklook.provider
 
 import android.content.Context
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Bundle
 import android.os.Handler
 import android.text.TextUtils
 import android.util.Log
-import com.android.axion.platform.AxFeatureState
-import com.android.axion.platform.AxPlatformClient
-import java.util.concurrent.Executor
 import com.android.axion.quicklook.QuickLookTarget
 import com.android.axion.quicklook.R
 import com.android.axion.quicklook.util.SettingsHelper
@@ -35,11 +36,47 @@ class MediaProvider(context: Context, workerHandler: Handler) :
     @Volatile private var currentTarget: QuickLookTarget? = null
     private var pauseTime = 0L
 
-    private val platformExecutor = Executor { command -> workerHandler.post(command) }
-    private val callback =
-        AxPlatformClient.StateCallback { key, state ->
-            if (key == AxPlatformClient.KEY_MEDIA) updateFromState(state)
+    // LOSP native Media
+    private val sessions by lazy { context.getSystemService(MediaSessionManager::class.java) }
+    private var listening = false
+    private var controllers = emptyList<MediaController>()
+    private val listener = MediaSessionManager.OnActiveSessionsChangedListener {
+        if (listening) replaceSessions(it.orEmpty())
+    }
+    private val changes = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) = publishMedia()
+        override fun onPlaybackStateChanged(state: PlaybackState?) = publishMedia()
+        override fun onSessionDestroyed() {
+            if (listening) replaceSessions(sessions?.getActiveSessions(null).orEmpty())
         }
+    }
+
+    private fun replaceSessions(next: List<MediaController>) {
+        controllers.forEach { it.unregisterCallback(changes) }
+        controllers = next.toList()
+        controllers.forEach { it.registerCallback(changes, workerHandler) }
+        if (listening) publishMedia()
+    }
+
+    private fun publishMedia() {
+        if (!listening) return
+        val candidates = controllers.filter {
+            it.playbackState?.state in listOf(PlaybackState.STATE_PLAYING, PlaybackState.STATE_PAUSED) &&
+                !it.metadata?.description?.title.isNullOrBlank()
+        }
+        val active = candidates.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        } ?: candidates.firstOrNull()
+        val metadata = active?.metadata
+        updateFromState(Bundle().apply {
+            putString("track", metadata?.description?.title?.toString().orEmpty())
+            putString("artist", metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata?.description?.subtitle?.toString().orEmpty())
+            putString("album", metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty())
+            putString("packageName", active?.packageName.orEmpty())
+            putBoolean("isPlaying", active?.playbackState?.state == PlaybackState.STATE_PLAYING)
+        })
+    }
 
     override val providerType
         get() = QuickLookTarget.TYPE_MEDIA
@@ -56,21 +93,33 @@ class MediaProvider(context: Context, workerHandler: Handler) :
     }
 
     override fun start() {
-        Log.d(TAG, "start: isEnabled=$isEnabled")
-        val client = AxPlatformClient.getInstance()
-        client.init(context)
-        client.registerCallback(platformExecutor, callback)
         workerHandler.post {
-            val initial = client.getState(AxPlatformClient.KEY_MEDIA)
-            if (!initial.isEmpty) updateFromState(initial)
+            val manager = sessions ?: return@post
+            if (listening) return@post
+            try {
+                manager.addOnActiveSessionsChangedListener(listener, null, workerHandler)
+                listening = true
+                replaceSessions(manager.getActiveSessions(null))
+            } catch (e: SecurityException) {
+                stopListening()
+                Log.w(TAG, "Cannot read active media sessions", e)
+            }
         }
     }
 
-    override fun shutdown() {
-        AxPlatformClient.getInstance().unregisterCallback(callback)
+    private fun stopListening() {
+        if (listening) sessions?.removeOnActiveSessionsChangedListener(listener)
+        listening = false
+        replaceSessions(emptyList())
+        pauseTime = 0L
+        currentTarget = null
     }
 
-    private fun updateFromState(state: AxFeatureState) {
+    override fun shutdown() {
+        workerHandler.post { stopListening() }
+    }
+
+    private fun updateFromState(state: Bundle) {
         if (!isEnabled) {
             currentTarget = null
             notifyUpdate()

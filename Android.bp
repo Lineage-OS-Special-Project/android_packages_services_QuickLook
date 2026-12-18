@@ -41,8 +41,8 @@ android_app {
     resource_dirs: ["res"],
 
     static_libs: [
+        "OmniJawsClient",
         "ax_compose",
-        "ax_platform_hooks",
         "axquicklook-client",
         "axquicklook-smartspace-proto",
         "androidx.activity_activity-compose",
